@@ -7,3 +7,4 @@ README.md
 LICENSE
 setup.sh
 docker-compose.yml
+docker-compose.override.yml

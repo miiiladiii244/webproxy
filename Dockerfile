@@ -18,10 +18,11 @@ WORKDIR /app
 COPY --from=build /app/publish ./
 
 ENV LISTEN_HOST=0.0.0.0 \
-    LISTEN_PORT=1080 \
+    LISTEN_PORT=61080 \
+    HTTP_LISTEN_PORT=61081 \
     BLOCK_PRIVATE_DESTINATIONS=true \
     DOTNET_EnableDiagnostics=0
 
-EXPOSE 1080/tcp
+EXPOSE 61080/tcp 61081/tcp
 
 ENTRYPOINT ["dotnet", "/app/TitaniumSocksProxy.dll"]

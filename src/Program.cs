@@ -21,15 +21,27 @@ if (!IPAddress.TryParse(bindHost, out var bindAddress))
     return 1;
 }
 
-var portRaw = Environment.GetEnvironmentVariable("LISTEN_PORT")?.Trim();
-if (string.IsNullOrEmpty(portRaw))
+// Proxy types: SOCKS5 (default on) and HTTP (default off), sharing one login and all limits.
+// Internal listen ports are deliberately unusual: Titanium's self-loop guard does a blocking
+// reverse-DNS lookup for every outbound connection whose destination port equals one of its
+// listening ports, which stalls requests to common ports such as 1080 or 8080.
+if (!TryReadBoolSetting("SOCKS_ENABLED", true, out var socksEnabled) ||
+    !TryReadBoolSetting("HTTP_ENABLED", false, out var httpEnabled) ||
+    !TryReadIntSetting("LISTEN_PORT", 61080, 1, 65535, out var socksPort) ||
+    !TryReadIntSetting("HTTP_LISTEN_PORT", 61081, 1, 65535, out var httpPort))
 {
-    portRaw = "1080";
+    return 1;
 }
 
-if (!int.TryParse(portRaw, out var port) || port < 1 || port > 65535)
+if (!socksEnabled && !httpEnabled)
 {
-    Console.Error.WriteLine($"Error: Invalid LISTEN_PORT '{portRaw}'. Must be 1-65535.");
+    Console.Error.WriteLine("Error: Both SOCKS_ENABLED and HTTP_ENABLED are false; nothing to serve.");
+    return 1;
+}
+
+if (socksEnabled && httpEnabled && socksPort == httpPort)
+{
+    Console.Error.WriteLine($"Error: LISTEN_PORT and HTTP_LISTEN_PORT must differ (both are {socksPort}).");
     return 1;
 }
 
@@ -47,11 +59,8 @@ if (expectedPass.Length < MinPasswordLength)
     return 1;
 }
 
-var blockPrivateRaw = Environment.GetEnvironmentVariable("BLOCK_PRIVATE_DESTINATIONS")?.Trim();
-var blockPrivate = true;
-if (!string.IsNullOrEmpty(blockPrivateRaw) && !bool.TryParse(blockPrivateRaw, out blockPrivate))
+if (!TryReadBoolSetting("BLOCK_PRIVATE_DESTINATIONS", true, out var blockPrivate))
 {
-    Console.Error.WriteLine($"Error: Invalid BLOCK_PRIVATE_DESTINATIONS '{blockPrivateRaw}'. Expected 'true' or 'false'.");
     return 1;
 }
 
@@ -152,38 +161,51 @@ if (blockedNetworks.Count > 0)
     };
 }
 
-var socksEndPoint = new SocksProxyEndPoint(bindAddress, port, decryptSsl: false)
+async Task<bool> AuthenticateAsync(string? userName, string? password, IPEndPoint? client, string protocol)
 {
-    AuthenticateUserFunc = async args =>
+    var userHash = SHA256.HashData(Encoding.UTF8.GetBytes(userName ?? string.Empty));
+    var passHash = SHA256.HashData(Encoding.UTF8.GetBytes(password ?? string.Empty));
+
+    var userMatch = CryptographicOperations.FixedTimeEquals(userHash, expectedUserHash);
+    var passMatch = CryptographicOperations.FixedTimeEquals(passHash, expectedPassHash);
+    if (userMatch && passMatch)
     {
-        var userHash = SHA256.HashData(Encoding.UTF8.GetBytes(args.UserName ?? string.Empty));
-        var passHash = SHA256.HashData(Encoding.UTF8.GetBytes(args.Password ?? string.Empty));
-
-        var userMatch = CryptographicOperations.FixedTimeEquals(userHash, expectedUserHash);
-        var passMatch = CryptographicOperations.FixedTimeEquals(passHash, expectedPassHash);
-        if (userMatch && passMatch)
+        if (client is not null && pendingHandshakes.TryRemove(client, out var deadline))
         {
-            if (args.ClientRemoteEndPoint is { } client && pendingHandshakes.TryRemove(client, out var deadline))
-            {
-                deadline.Cancel();
-            }
-
-            return true;
+            deadline.Cancel();
         }
 
-        Console.Error.WriteLine(
-            $"[{DateTimeOffset.UtcNow:O}] SOCKS5 authentication failed from {args.ClientRemoteEndPoint?.Address?.ToString() ?? "unknown"}");
-        await Task.Delay(250);
-        return false;
+        return true;
     }
-};
 
-proxyServer.AddEndPoint(socksEndPoint);
+    Console.Error.WriteLine(
+        $"[{DateTimeOffset.UtcNow:O}] {protocol} authentication failed from {client?.Address?.ToString() ?? "unknown"}");
+    await Task.Delay(250);
+    return false;
+}
+
+if (socksEnabled)
+{
+    proxyServer.AddEndPoint(new SocksProxyEndPoint(bindAddress, socksPort, decryptSsl: false)
+    {
+        AuthenticateUserFunc = args => AuthenticateAsync(args.UserName, args.Password, args.ClientRemoteEndPoint, "SOCKS5")
+    });
+}
+
+if (httpEnabled)
+{
+    // Basic auth on every request and CONNECT; HTTPS is tunnelled without decryption.
+    proxyServer.ProxyBasicAuthenticateFunc = (session, userName, password) =>
+        AuthenticateAsync(userName, password, session?.ClientRemoteEndPoint, "HTTP proxy");
+    proxyServer.AddEndPoint(new ExplicitProxyEndPoint(bindAddress, httpPort, decryptSsl: false));
+}
+
 proxyServer.Start();
 
 Console.WriteLine(
-    $"Titanium SOCKS5 proxy listening on {bindAddress}:{port} " +
-    $"(RFC 1929 auth enabled, SSL passthrough, block private destinations: {blockPrivate}, " +
+    $"Titanium proxy listening (SOCKS5: {(socksEnabled ? $"{bindAddress}:{socksPort}" : "disabled")}, " +
+    $"HTTP: {(httpEnabled ? $"{bindAddress}:{httpPort}" : "disabled")}; " +
+    $"auth required, TLS passthrough, block private destinations: {blockPrivate}, " +
     $"blocked destinations: {blockedNetworks.Count}, max connections: {maxConnections}, " +
     $"handshake timeout: {handshakeTimeoutSeconds}s).");
 
@@ -264,6 +286,24 @@ static bool PrefixMatches(byte[] address, byte[] prefix, int bits)
 
     var mask = (byte)(0xFF << (8 - remainder));
     return (address[fullBytes] & mask) == (prefix[fullBytes] & mask);
+}
+
+static bool TryReadBoolSetting(string name, bool defaultValue, out bool value)
+{
+    var raw = Environment.GetEnvironmentVariable(name)?.Trim();
+    if (string.IsNullOrEmpty(raw))
+    {
+        value = defaultValue;
+        return true;
+    }
+
+    if (bool.TryParse(raw, out value))
+    {
+        return true;
+    }
+
+    Console.Error.WriteLine($"Error: Invalid {name} '{raw}'. Expected 'true' or 'false'.");
+    return false;
 }
 
 static bool TryReadIntSetting(string name, int defaultValue, int min, int max, out int value)

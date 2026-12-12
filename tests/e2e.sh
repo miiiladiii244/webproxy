@@ -15,7 +15,7 @@ PASS_="ciSecretPass987654"
 AUTH="${USER_}:${PASS_}"
 LINKLOCAL_NET="socks-ci-linklocal"
 METADATA_IP="169.254.170.254"
-CONTAINERS=(socks-ci-test socks-ci-open socks-ci-limits socks-ci-target socks-ci-meta socks-ci-startup)
+CONTAINERS=(socks-ci-test socks-ci-open socks-ci-limits socks-ci-httponly socks-ci-target socks-ci-meta socks-ci-startup)
 
 remove_fixtures() {
   docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true
@@ -23,7 +23,7 @@ remove_fixtures() {
 }
 cleanup() {
   if [[ "${PASSED:-0}" -ne 1 ]]; then
-    for c in socks-ci-test socks-ci-open socks-ci-limits; do
+    for c in socks-ci-test socks-ci-open socks-ci-limits socks-ci-httponly; do
       echo "--- logs: $c" >&2
       docker logs "$c" 2>&1 | tail -40 >&2 || true
     done
@@ -36,12 +36,13 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "PASS: $*"; }
 
-# start_proxy NAME HOST_PORT [extra docker args...]
+# start_proxy NAME SOCKS_HOST_PORT HTTP_HOST_PORT [extra docker args...]
+# Both proxy types are enabled unless the extra args say otherwise.
 start_proxy() {
-  local name="$1" host_port="$2"
-  shift 2
-  docker run -d --name "$name" -p "127.0.0.1:${host_port}:1080" \
-    -e PROXY_USER="$USER_" -e PROXY_PASS="$PASS_" \
+  local name="$1" socks_port="$2" http_port="$3"
+  shift 3
+  docker run -d --name "$name" -p "127.0.0.1:${socks_port}:61080" -p "127.0.0.1:${http_port}:61081" \
+    -e PROXY_USER="$USER_" -e PROXY_PASS="$PASS_" -e HTTP_ENABLED=true \
     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
     "$@" "$IMG" >/dev/null
   docker network connect "$LINKLOCAL_NET" "$name"
@@ -49,7 +50,7 @@ start_proxy() {
 
 wait_ready() {
   for _ in $(seq 1 60); do
-    docker logs "$1" 2>&1 | grep -q "Titanium SOCKS5 proxy listening" && return 0
+    docker logs "$1" 2>&1 | grep -q "Titanium proxy listening" && return 0
     sleep 0.5
   done
   fail "$1 did not start"
@@ -69,14 +70,26 @@ expect_startup_failure() {
   pass "$desc"
 }
 
-# get_via PORT URL: succeeds only if the proxied HTTP request returns 2xx.
+# get_via PORT URL: succeeds only if the request through the SOCKS5 proxy returns 2xx.
 get_via() {
   curl -fsS --max-time 8 --socks5-hostname "${AUTH}@127.0.0.1:$1" "$2" >/dev/null 2>&1
+}
+
+# http_get_via PORT URL: same through the HTTP proxy (absolute-URI request).
+http_get_via() {
+  curl -fsS --max-time 8 -x "http://${AUTH}@127.0.0.1:$1" "$2" >/dev/null 2>&1
+}
+
+# http_tunnel_via PORT URL: same, forcing a CONNECT tunnel (how browsers reach HTTPS sites).
+http_tunnel_via() {
+  curl -fsS --max-time 8 -p -x "http://${AUTH}@127.0.0.1:$1" "$2" >/dev/null 2>&1
 }
 
 echo "Starting fixtures..."
 docker network create --subnet 169.254.170.0/24 "$LINKLOCAL_NET" >/dev/null
 HTTPD='mkdir -p /w && echo ok > /w/index.html && exec httpd -f -p 8080 -h /w'
+# Targets listen on 8080 on purpose: a common web port must stay reachable with both
+# proxy types enabled (regression test for Titanium's listening-port loop guard).
 # Private-IP target on the default bridge (172.16.0.0/12).
 docker run -d --name socks-ci-target busybox:1.37 sh -c "$HTTPD" >/dev/null
 # Stand-in for a cloud metadata service on a link-local address.
@@ -85,13 +98,15 @@ TARGET_IP="$(docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' 
 [[ -n "$TARGET_IP" ]] || fail "could not determine private target IP"
 
 # Hardened defaults, short handshake deadline.
-start_proxy socks-ci-test 28443 -e HANDSHAKE_TIMEOUT_SECONDS=3
+start_proxy socks-ci-test 28443 28453 -e HANDSHAKE_TIMEOUT_SECONDS=3
 # Positive control: private blocking off.
-start_proxy socks-ci-open 28444 -e BLOCK_PRIVATE_DESTINATIONS=false -e HANDSHAKE_TIMEOUT_SECONDS=3
+start_proxy socks-ci-open 28444 28454 -e BLOCK_PRIVATE_DESTINATIONS=false -e HANDSHAKE_TIMEOUT_SECONDS=3
 # Same as the control plus an explicit blocklist and a tiny connection cap.
-start_proxy socks-ci-limits 28445 -e BLOCK_PRIVATE_DESTINATIONS=false \
+start_proxy socks-ci-limits 28445 28455 -e BLOCK_PRIVATE_DESTINATIONS=false \
   -e BLOCKED_DESTINATIONS="198.51.100.0/24,${TARGET_IP}" -e MAX_CONNECTIONS=2
-for c in socks-ci-test socks-ci-open socks-ci-limits; do wait_ready "$c"; done
+# HTTP proxy only: the SOCKS5 port must not answer.
+start_proxy socks-ci-httponly 28446 28456 -e SOCKS_ENABLED=false
+for c in socks-ci-test socks-ci-open socks-ci-limits socks-ci-httponly; do wait_ready "$c"; done
 
 echo "1. Valid credentials work over HTTPS"
 curl -fsS --max-time 15 --retry 3 --retry-connrefused --socks5-hostname "${AUTH}@127.0.0.1:28443" https://example.com >/dev/null \
@@ -152,7 +167,49 @@ echo "10. MAX_CONNECTIONS is enforced"
 "$PY" "$PROBE" cap 28445 "$USER_" "$PASS_" "$METADATA_IP" 8080 2 || fail "connection cap not enforced"
 pass "connection cap enforced and released"
 
-echo "11. Invalid configuration fails closed"
+echo "11. HTTP proxy: valid login works for HTTPS (CONNECT) and plain HTTP"
+curl -fsS --max-time 15 --retry 3 --retry-connrefused -x "http://${AUTH}@127.0.0.1:28453" https://example.com >/dev/null \
+  || fail "HTTP proxy rejected valid credentials (CONNECT)"
+http_get_via 28454 "http://${METADATA_IP}:8080/" || fail "HTTP proxy plain request failed on the control proxy"
+pass "HTTP proxy works"
+
+echo "12. HTTP proxy: missing or wrong login is rejected (407) and logged"
+code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -x "http://127.0.0.1:28453" http://example.com/ || true)"
+[[ "$code" == 407 ]] || fail "request without login got HTTP $code, expected 407"
+if curl -fsS --max-time 10 -p -x "http://127.0.0.1:28453" https://example.com >/dev/null 2>&1; then
+  fail "CONNECT without login was accepted"
+fi
+if curl -fsS --max-time 10 -x "http://${USER_}:WrongPassword123@127.0.0.1:28453" https://example.com >/dev/null 2>&1; then
+  fail "HTTP proxy accepted a wrong password"
+fi
+docker logs socks-ci-test 2>&1 | grep -q "HTTP proxy authentication failed" || fail "failed HTTP proxy login was not logged"
+pass "missing and wrong logins rejected and logged"
+
+echo "13. HTTP proxy: private, link-local and listed destinations are blocked"
+for target in "http://${TARGET_IP}:8080/" "http://${METADATA_IP}:8080/"; do
+  http_get_via 28454 "$target" || fail "control: $target unreachable through HTTP proxy with blocking off"
+  http_tunnel_via 28454 "$target" || fail "control: $target unreachable through CONNECT with blocking off"
+  if http_get_via 28453 "$target"; then fail "HTTP proxy allowed private destination $target"; fi
+  if http_tunnel_via 28453 "$target"; then fail "HTTP proxy CONNECT allowed private destination $target"; fi
+done
+if http_get_via 28455 "http://${TARGET_IP}:8080/"; then fail "HTTP proxy allowed listed destination"; fi
+if http_tunnel_via 28455 "http://${TARGET_IP}:8080/"; then fail "HTTP proxy CONNECT allowed listed destination"; fi
+http_get_via 28455 "http://${METADATA_IP}:8080/" || fail "HTTP proxy blocked an unlisted destination"
+pass "HTTP proxy blocks private, link-local and listed destinations (controls reached them)"
+
+echo "14. HTTP proxy: idle clients are disconnected at the handshake deadline"
+"$PY" "$PROBE" idle-closed 28453 2 10 || fail "idle HTTP proxy connection was not closed in time"
+pass "idle HTTP proxy connection closed"
+
+echo "15. HTTP-only mode does not serve SOCKS5"
+curl -fsS --max-time 15 --retry 3 --retry-connrefused -x "http://${AUTH}@127.0.0.1:28456" https://example.com >/dev/null \
+  || fail "HTTP-only proxy does not work"
+if curl -fsS --max-time 8 --socks5-hostname "${AUTH}@127.0.0.1:28446" https://example.com >/dev/null 2>&1; then
+  fail "SOCKS5 answered although SOCKS_ENABLED=false"
+fi
+pass "HTTP-only mode serves HTTP and not SOCKS5"
+
+echo "16. Invalid configuration fails closed"
 expect_startup_failure "missing credentials" "PROXY_USER and PROXY_PASS must both be set"
 expect_startup_failure "weak password" "must be at least 12 characters" \
   -e PROXY_USER=ciUser -e PROXY_PASS=short123
@@ -164,6 +221,12 @@ expect_startup_failure "invalid MAX_CONNECTIONS" "Invalid MAX_CONNECTIONS" \
   -e PROXY_USER=ciUser -e PROXY_PASS="$PASS_" -e MAX_CONNECTIONS=0
 expect_startup_failure "invalid HANDSHAKE_TIMEOUT_SECONDS" "Invalid HANDSHAKE_TIMEOUT_SECONDS" \
   -e PROXY_USER=ciUser -e PROXY_PASS="$PASS_" -e HANDSHAKE_TIMEOUT_SECONDS=abc
+expect_startup_failure "invalid HTTP_ENABLED" "Invalid HTTP_ENABLED" \
+  -e PROXY_USER=ciUser -e PROXY_PASS="$PASS_" -e HTTP_ENABLED=yes
+expect_startup_failure "both proxies disabled" "nothing to serve" \
+  -e PROXY_USER=ciUser -e PROXY_PASS="$PASS_" -e SOCKS_ENABLED=false
+expect_startup_failure "same port for both proxies" "must differ" \
+  -e PROXY_USER=ciUser -e PROXY_PASS="$PASS_" -e HTTP_ENABLED=true -e HTTP_LISTEN_PORT=61080
 
 PASSED=1
 echo "All end-to-end tests passed."

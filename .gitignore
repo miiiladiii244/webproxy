@@ -5,3 +5,4 @@ src/obj/
 *.user
 .vs/
 .DS_Store
+docker-compose.override.yml
