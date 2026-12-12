@@ -15,7 +15,17 @@ services:
       LISTEN_PORT: "1080"
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    # Resource caps so the proxy cannot starve other workloads on a shared server.
+    # Override any of these in .env (e.g. PROXY_CPUS=0.5, PROXY_MEMORY=256m).
+    cpus: "${PROXY_CPUS:-1.0}"
+    mem_limit: "${PROXY_MEMORY:-512m}"
+    memswap_limit: "${PROXY_MEMORY:-512m}"
+    pids_limit: ${PROXY_PIDS:-256}
+    ulimits:
+      nofile:
+        soft: ${PROXY_NOFILE:-4096}
+        hard: ${PROXY_NOFILE:-4096}
     cap_drop:
       - ALL
     security_opt:

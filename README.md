@@ -6,6 +6,8 @@ One-command Docker setup for a fast, authenticated **SOCKS5** proxy on Ubuntu se
 
 - **SOCKS5 with RFC 1929 username/password authentication** — unauthenticated SOCKS5 and all SOCKS4 connections are rejected; credentials are compared in constant time via SHA-256, passwords must be at least 12 characters, and failed logins are logged to `stderr`.
 - **Internal network SSRF protection (on by default)** — blocks outbound connections to loopback, RFC 1918 private networks, Docker host bridges, and cloud metadata (`169.254.169.254`). Set `BLOCK_PRIVATE_DESTINATIONS=false` in `.env` if you intentionally want internal network access.
+- **Server's own public IP blocked** — `setup.sh` adds it to `BLOCKED_DESTINATIONS`, so proxy users cannot reach other services published on this server (private-range blocking alone does not cover the public IP).
+- **Resource limits for shared servers** — CPU, memory, process and open-file caps on the container, plus a cap on concurrent connections and a deadline for clients that never finish logging in. See [Configuration](#configuration).
 - **End-to-end TLS passthrough** (`decryptSsl: false`) — no MITM or custom CA certificates needed in your browser.
 - **Random unused port** (20000–60000) or any custom port you specify.
 - **Random safe ASCII username & 24-character password** stored locally in `.env` (`chmod 600`, git-ignored).
@@ -46,7 +48,25 @@ cd webproxy
 ./setup.sh --build
 ```
 
-> **Forks / custom registries:** Override the Docker image via `PROXY_IMAGE=ghcr.io/<owner>/<repo>:latest` or pass `--build` to build locally from source.
+> **Forks / custom registries:** Set `PROXY_IMAGE=ghcr.io/<owner>/<repo>:latest` in `.env` (re-running `setup.sh` keeps it) or pass `--build` to build locally from source.
+
+## Configuration
+
+All settings live in `.env`. `setup.sh` only updates the keys it manages (`PROXY_PORT`, `PROXY_USER`, `PROXY_PASS`, and adding the server IP to `BLOCKED_DESTINATIONS`) and keeps everything else. Apply changes with `docker compose up -d --force-recreate`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `BLOCK_PRIVATE_DESTINATIONS` | `true` | Block loopback, private, link-local and cloud metadata destinations. |
+| `BLOCKED_DESTINATIONS` | server's public IP | Extra comma-separated IPs or CIDRs to refuse, e.g. `203.0.113.7,198.51.100.0/24`. |
+| `MAX_CONNECTIONS` | `512` | Maximum concurrent client connections; extra ones are closed immediately. |
+| `HANDSHAKE_TIMEOUT_SECONDS` | `15` | Clients that have not logged in within this time are disconnected. |
+| `PROXY_CPUS` | `1.0` | CPU cores the container may use. Must not exceed the server's core count. |
+| `PROXY_MEMORY` | `512m` | Memory limit (no extra swap). .NET adapts its heap to this limit. |
+| `PROXY_PIDS` | `256` | Maximum processes/threads in the container. |
+| `PROXY_NOFILE` | `4096` | Open-file limit; each proxied connection uses two. Keep it above `2 × MAX_CONNECTIONS`. |
+| `PROXY_IMAGE` | `ghcr.io/miiiladiii244/webproxy:latest` | Image to run. |
+
+For a small VPS shared with other apps, `PROXY_CPUS=0.5` and `PROXY_MEMORY=256m` are reasonable starting points. **Bandwidth is not limited**: heavy proxy use can still saturate the server's network link. Use your provider's traffic controls or `tc` on the host if that matters.
 
 Run `./setup.sh --help` for all options.
 

@@ -13,6 +13,7 @@ ARG_PASS=""
 NON_INTERACTIVE=0
 FORCE_REGEN=0
 FORCE_BUILD=0
+BLOCK_HOST_IP=1
 
 usage() {
   cat <<'EOF'
@@ -27,6 +28,7 @@ Options:
   -w, --pass <PASS>   SOCKS5 password (min 12 chars; allowed: A-Z a-z 0-9 . _ -)
   -f, --force         Overwrite existing .env and regenerate credentials
   --build             Build the Docker image locally instead of pulling from GHCR
+  --allow-host-ip     Do not add this server's public IP to BLOCKED_DESTINATIONS
   -y, --yes           Non-interactive mode (preserves existing .env unless --force)
   -h, --help          Show this help message
 EOF
@@ -55,6 +57,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --build)
       FORCE_BUILD=1
+      shift
+      ;;
+    --allow-host-ip)
+      BLOCK_HOST_IP=0
       shift
       ;;
     -y|--yes)
@@ -149,6 +155,42 @@ read_env_value() {
   local key="$1"
   local file="$2"
   awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
+
+# Update KEY=VALUE in .env in place (appending if missing); all other lines are preserved.
+set_env_key() {
+  local key="$1" value="$2" tmp
+  tmp="$(umask 077 && mktemp "${SCRIPT_DIR}/.env.XXXXXX")"
+  if [[ -f .env ]]; then
+    awk -v k="$key" -v v="$value" -F= '
+      $1 == k { if (!done) print k "=" v; done = 1; next }
+      { print }
+      END { if (!done) print k "=" v }
+    ' .env > "$tmp"
+  else
+    printf '%s=%s\n' "$key" "$value" > "$tmp"
+  fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" .env
+}
+
+# Set KEY only if .env does not define it yet (keeps user overrides).
+ensure_env_key() {
+  local key="$1" value="$2"
+  if [[ ! -f .env ]] || ! grep -q "^${key}=" .env; then
+    set_env_key "$key" "$value"
+  fi
+}
+
+# Append an address to the comma-separated BLOCKED_DESTINATIONS list if not already present.
+add_blocked_destination() {
+  local addr="$1" current
+  current="$(read_env_value "BLOCKED_DESTINATIONS" ".env" 2>/dev/null || true)"
+  if [[ ",${current}," == *",${addr},"* ]]; then
+    return 0
+  fi
+  set_env_key "BLOCKED_DESTINATIONS" "${current:+${current},}${addr}"
+  echo "Added this server's public IP (${addr}) to BLOCKED_DESTINATIONS so proxy users cannot reach services published on it."
 }
 
 ensure_docker() {
@@ -314,22 +356,35 @@ else
     exit 1
   fi
 
-  # 4. Write .env with strict permissions (0600)
-  (
-    umask 077
-    cat > .env <<EOF
-PROXY_PORT=${PROXY_PORT}
-PROXY_USER=${PROXY_USER}
-PROXY_PASS=${PROXY_PASS}
-BLOCK_PRIVATE_DESTINATIONS=true
-EOF
-  )
-  chmod 600 .env
+  # 4. Write .env with strict permissions (0600), keeping any other keys already in it
+  set_env_key "PROXY_PORT" "$PROXY_PORT"
+  set_env_key "PROXY_USER" "$PROXY_USER"
+  set_env_key "PROXY_PASS" "$PROXY_PASS"
   echo
   echo "Saved configuration to ${SCRIPT_DIR}/.env (chmod 600)."
 fi
 
-# 5. Pull prebuilt image (fast) or build locally, then start container
+ensure_env_key "BLOCK_PRIVATE_DESTINATIONS" "true"
+
+# 5. Detect public IP: shown in the summary and blocked as a proxy destination, because
+#    private-range blocking does not cover it and it exposes other containers' published ports.
+SERVER_IP=""
+if command -v curl >/dev/null 2>&1; then
+  SERVER_IP="$(curl -fsS -4 --max-time 4 https://api.ipify.org 2>/dev/null || curl -fsS -4 --max-time 4 https://ifconfig.me 2>/dev/null || true)"
+fi
+if [[ ! "$SERVER_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+  SERVER_IP=""
+fi
+if [[ -n "$SERVER_IP" && "$BLOCK_HOST_IP" -eq 1 ]]; then
+  add_blocked_destination "$SERVER_IP"
+elif [[ -z "$SERVER_IP" && "$BLOCK_HOST_IP" -eq 1 ]]; then
+  echo "Warning: Could not detect this server's public IP; add it to BLOCKED_DESTINATIONS in .env manually." >&2
+fi
+if [[ -z "$SERVER_IP" ]]; then
+  SERVER_IP="<YOUR_SERVER_IP>"
+fi
+
+# 6. Pull prebuilt image (fast) or build locally, then start container
 echo
 if [[ "$FORCE_BUILD" -eq 1 ]]; then
   echo "Building and starting Titanium SOCKS5 proxy container locally (restart: always)..."
@@ -344,21 +399,12 @@ else
   fi
 fi
 
-# 6. Wait briefly and verify container status
+# 7. Wait briefly and verify container status
 sleep 2
 if ! "${DOCKER_CMD[@]}" ps --filter "name=^/titanium-socks-proxy$" --filter "status=running" --format '{{.Names}}' | grep -q "titanium-socks-proxy"; then
   echo "Error: Container failed to stay running. Recent logs:" >&2
   "${COMPOSE_CMD[@]}" logs --tail=30 >&2 || true
   exit 1
-fi
-
-# 7. Detect public IP for convenience
-SERVER_IP=""
-if command -v curl >/dev/null 2>&1; then
-  SERVER_IP="$(curl -fsS -4 --max-time 4 https://api.ipify.org 2>/dev/null || curl -fsS -4 --max-time 4 https://ifconfig.me 2>/dev/null || true)"
-fi
-if [[ -z "$SERVER_IP" ]]; then
-  SERVER_IP="<YOUR_SERVER_IP>"
 fi
 
 COMPOSE_DISPLAY="${COMPOSE_CMD[*]}"
