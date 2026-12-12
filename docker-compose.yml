@@ -1,6 +1,6 @@
 services:
   socks-proxy:
-    image: ghcr.io/miiiladiii244/webproxy:latest
+    image: ${PROXY_IMAGE:-ghcr.io/miiiladiii244/webproxy:latest}
     build:
       context: .
       dockerfile: Dockerfile

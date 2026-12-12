@@ -9,11 +9,12 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  build-and-test:
+  test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         run: |
@@ -22,14 +23,14 @@ jobs:
           git fetch --depth=1 origin "${{ github.sha }}"
           git checkout FETCH_HEAD
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Check setup.sh syntax
+        run: bash -n setup.sh
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build local test image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
@@ -37,7 +38,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Run end-to-end SOCKS5 authentication tests
+      - name: Run end-to-end SOCKS5 security & auth tests
         run: |
           set -euo pipefail
           docker run -d --name socks-ci-test \
@@ -51,44 +52,102 @@ jobs:
 
           trap 'docker logs socks-ci-test || true; docker rm -f socks-ci-test || true' EXIT
 
-          sleep 2
+          echo "Waiting for SOCKS5 proxy port to become ready..."
+          ready=0
+          for _ in $(seq 1 30); do
+            if (exec 3<>/dev/tcp/127.0.0.1/28443) 2>/dev/null; then
+              exec 3>&- 3<&-
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "FAIL: Proxy port did not become ready in time." >&2
+            exit 1
+          fi
 
           echo "1. Verifying valid SOCKS5 credentials over HTTPS..."
           curl -fsS --max-time 15 --socks5-hostname "ciUser123:ciSecretPass987654@127.0.0.1:28443" https://example.com >/dev/null
           echo "PASS: Valid credentials succeeded."
 
-          echo "2. Verifying wrong password is rejected..."
-          if curl -fsS --max-time 10 --socks5-hostname "ciUser123:WrongPass@127.0.0.1:28443" https://example.com >/dev/null 2>&1; then
+          echo "2. Verifying wrong password is rejected and logged..."
+          if curl -fsS --max-time 10 --socks5-hostname "ciUser123:WrongPassword123@127.0.0.1:28443" https://example.com >/dev/null 2>&1; then
             echo "FAIL: Wrong password was accepted!" >&2
             exit 1
           fi
-          echo "PASS: Wrong password rejected."
+          docker logs socks-ci-test 2>&1 | grep -q "SOCKS5 authentication failed"
+          echo "PASS: Wrong password rejected and logged."
 
           echo "3. Verifying unauthenticated SOCKS5 is rejected..."
           if curl -fsS --max-time 10 --socks5-hostname "127.0.0.1:28443" https://example.com >/dev/null 2>&1; then
-            echo "FAIL: Unauthenticated connection was accepted!" >&2
+            echo "FAIL: Unauthenticated SOCKS5 connection was accepted!" >&2
             exit 1
           fi
-          echo "PASS: Unauthenticated connection rejected."
+          echo "PASS: Unauthenticated SOCKS5 rejected."
 
-          echo "4. Verifying container refuses to start without credentials..."
-          if docker run --rm titanium-socks-proxy:test >/dev/null 2>&1; then
+          echo "4. Verifying SOCKS4 is rejected..."
+          if curl -fsS --max-time 10 --socks4 "127.0.0.1:28443" https://example.com >/dev/null 2>&1; then
+            echo "FAIL: SOCKS4 connection was accepted!" >&2
+            exit 1
+          fi
+          echo "PASS: SOCKS4 rejected."
+
+          echo "5. Verifying loopback & cloud metadata destinations are blocked..."
+          if curl -fsS --max-time 5 --socks5-hostname "ciUser123:ciSecretPass987654@127.0.0.1:28443" http://127.0.0.1:28443 >/dev/null 2>&1; then
+            echo "FAIL: Loopback destination was allowed!" >&2
+            exit 1
+          fi
+          if curl -fsS --max-time 5 --socks5-hostname "ciUser123:ciSecretPass987654@127.0.0.1:28443" http://169.254.169.254/latest/meta-data/ >/dev/null 2>&1; then
+            echo "FAIL: Cloud metadata destination was allowed!" >&2
+            exit 1
+          fi
+          echo "PASS: Loopback and metadata destinations blocked."
+
+          echo "6. Verifying container refuses to start without credentials..."
+          if timeout 10 docker run --rm titanium-socks-proxy:test >/dev/null 2>&1; then
             echo "FAIL: Container started without credentials!" >&2
             exit 1
           fi
           echo "PASS: Missing credentials failed closed."
 
+          echo "7. Verifying container refuses weak passwords (< 12 chars)..."
+          if timeout 10 docker run --rm -e PROXY_USER=ciUser -e PROXY_PASS=short123 titanium-socks-proxy:test >/dev/null 2>&1; then
+            echo "FAIL: Container accepted weak password!" >&2
+            exit 1
+          fi
+          echo "PASS: Weak password rejected."
+
+  publish:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push multi-arch image to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -99,6 +158,6 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=Hardened Titanium.Web.Proxy SOCKS5 proxy with RFC 1929 authentication
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.licenses=Apache-2.0
           cache-from: type=gha
           cache-to: type=gha,mode=max

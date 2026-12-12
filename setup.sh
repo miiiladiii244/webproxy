@@ -4,29 +4,30 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+MIN_PASS_LEN=12
+
 # Defaults / CLI options
 ARG_PORT=""
 ARG_USER=""
 ARG_PASS=""
 NON_INTERACTIVE=0
+FORCE_REGEN=0
 FORCE_BUILD=0
-UFW_MODE="ask" # ask | yes | no
 
 usage() {
   cat <<'EOF'
 Usage: ./setup.sh [options]
 
 Sets up a Dockerized Titanium Web Proxy SOCKS5 server with RFC 1929
-username/password authentication, restart=always, and optional UFW rule.
+username/password authentication and restart=always.
 
 Options:
   -p, --port <PORT>   TCP port to expose (default: random unused port 20000-60000)
-  -u, --user <USER>   SOCKS5 username (default: random ASCII)
-  -w, --pass <PASS>   SOCKS5 password (default: random ASCII)
+  -u, --user <USER>   SOCKS5 username (allowed: A-Z a-z 0-9 . _ -)
+  -w, --pass <PASS>   SOCKS5 password (min 12 chars; allowed: A-Z a-z 0-9 . _ -)
+  -f, --force         Overwrite existing .env and regenerate credentials
   --build             Build the Docker image locally instead of pulling from GHCR
-  --ufw               Open the configured TCP port in UFW without prompting
-  --no-ufw            Skip UFW firewall configuration
-  -y, --yes           Non-interactive mode (accept defaults/random values)
+  -y, --yes           Non-interactive mode (preserves existing .env unless --force)
   -h, --help          Show this help message
 EOF
 }
@@ -48,16 +49,12 @@ while [[ $# -gt 0 ]]; do
       ARG_PASS="$2"
       shift 2
       ;;
-    --ufw)
-      UFW_MODE="yes"
+    -f|--force)
+      FORCE_REGEN=1
       shift
       ;;
     --build)
       FORCE_BUILD=1
-      shift
-      ;;
-    --no-ufw)
-      UFW_MODE="no"
       shift
       ;;
     -y|--yes)
@@ -130,10 +127,15 @@ validate_port() {
   [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 ))
 }
 
-validate_ascii_cred() {
+validate_username() {
   local val="$1"
-  # Printable ASCII, no whitespace, max 255 bytes (RFC 1929 limit)
-  [[ -n "$val" && "${#val}" -le 255 && "$val" =~ ^[!-~]+$ ]]
+  # Safe subset: avoids .env $VAR expansion, quoting quirks, and URL breakage
+  [[ -n "$val" && "${#val}" -le 64 && "$val" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+validate_password() {
+  local val="$1"
+  [[ "${#val}" -ge "$MIN_PASS_LEN" && "${#val}" -le 128 && "$val" =~ ^[A-Za-z0-9._-]+$ ]]
 }
 
 confirm() {
@@ -141,6 +143,12 @@ confirm() {
   local reply=""
   read -r -p "${prompt} [y/N]: " reply || true
   [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+read_env_value() {
+  local key="$1"
+  local file="$2"
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
 }
 
 ensure_docker() {
@@ -164,9 +172,10 @@ ensure_docker() {
   if docker info >/dev/null 2>&1; then
     DOCKER_CMD=(docker)
   elif run_privileged docker info >/dev/null 2>&1; then
-    DOCKER_CMD=(sudo docker)
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
       DOCKER_CMD=(docker)
+    else
+      DOCKER_CMD=(sudo docker)
     fi
   else
     echo "Error: Docker daemon is not running or not accessible." >&2
@@ -193,83 +202,106 @@ echo
 
 ensure_docker
 
-# Warn before overwriting existing .env in interactive mode
-if [[ -f ".env" && "$NON_INTERACTIVE" -eq 0 ]]; then
-  echo "Notice: Existing .env found in $SCRIPT_DIR."
-  if ! confirm "Overwrite existing configuration and regenerate credentials?"; then
-    echo "Aborted. Existing proxy configuration left untouched."
-    exit 0
+# Decide whether to keep existing .env or write a new one
+REUSE_EXISTING_ENV=0
+if [[ -f ".env" ]]; then
+  if [[ "$FORCE_REGEN" -eq 1 ]]; then
+    echo "Notice: --force specified; regenerating ${SCRIPT_DIR}/.env."
+  elif [[ -n "$ARG_PORT" || -n "$ARG_USER" || -n "$ARG_PASS" ]]; then
+    echo "Notice: Explicit credential/port flags specified; updating ${SCRIPT_DIR}/.env."
+  elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+    echo "Existing .env found; keeping existing credentials (pass --force to regenerate)."
+    REUSE_EXISTING_ENV=1
+  else
+    echo "Notice: Existing .env found in ${SCRIPT_DIR}."
+    if ! confirm "Overwrite existing .env and regenerate credentials?"; then
+      echo "Keeping existing .env and starting/updating the container."
+      REUSE_EXISTING_ENV=1
+    fi
   fi
   echo
 fi
 
-# 1. Port selection
-DEFAULT_PORT="$(pick_random_port)"
-if [[ -n "$ARG_PORT" ]]; then
-  PROXY_PORT="$ARG_PORT"
-elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
-  PROXY_PORT="$DEFAULT_PORT"
-else
-  read -r -p "SOCKS5 Port [Enter for random: ${DEFAULT_PORT}]: " INPUT_PORT || true
-  PROXY_PORT="${INPUT_PORT:-$DEFAULT_PORT}"
-fi
+if [[ "$REUSE_EXISTING_ENV" -eq 1 ]]; then
+  PROXY_PORT="$(read_env_value "PROXY_PORT" ".env")"
+  PROXY_USER="$(read_env_value "PROXY_USER" ".env")"
+  PROXY_PASS="$(read_env_value "PROXY_PASS" ".env")"
 
-if ! validate_port "$PROXY_PORT"; then
-  echo "Error: Invalid port '$PROXY_PORT'. Must be an integer between 1 and 65535." >&2
-  exit 1
-fi
-
-if is_port_in_use "$PROXY_PORT"; then
-  echo "Warning: TCP port ${PROXY_PORT} appears to be in use already."
-  if [[ "$NON_INTERACTIVE" -eq 0 ]] && ! confirm "Continue with port ${PROXY_PORT} anyway?"; then
+  if ! validate_port "$PROXY_PORT" || ! validate_username "$PROXY_USER" || ! validate_password "$PROXY_PASS"; then
+    echo "Error: Existing .env has invalid or weak values (password must be >= ${MIN_PASS_LEN} chars, allowed: A-Z a-z 0-9 . _ -)." >&2
+    echo "Re-run with --force to regenerate a clean .env." >&2
     exit 1
   fi
-fi
-
-# 2. Username selection
-DEFAULT_USER="px$(generate_random_alnum 10)"
-if [[ -n "$ARG_USER" ]]; then
-  PROXY_USER="$ARG_USER"
-elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
-  PROXY_USER="$DEFAULT_USER"
 else
-  read -r -p "SOCKS5 Username [Enter for random: ${DEFAULT_USER}]: " INPUT_USER || true
-  PROXY_USER="${INPUT_USER:-$DEFAULT_USER}"
-fi
+  # 1. Port selection
+  DEFAULT_PORT="$(pick_random_port)"
+  if [[ -n "$ARG_PORT" ]]; then
+    PROXY_PORT="$ARG_PORT"
+  elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+    PROXY_PORT="$DEFAULT_PORT"
+  else
+    read -r -p "SOCKS5 Port [Enter for random: ${DEFAULT_PORT}]: " INPUT_PORT || true
+    PROXY_PORT="${INPUT_PORT:-$DEFAULT_PORT}"
+  fi
 
-if ! validate_ascii_cred "$PROXY_USER"; then
-  echo "Error: Username must be 1-255 printable ASCII characters without spaces." >&2
-  exit 1
-fi
+  if ! validate_port "$PROXY_PORT"; then
+    echo "Error: Invalid port '$PROXY_PORT'. Must be an integer between 1 and 65535." >&2
+    exit 1
+  fi
 
-# 3. Password selection
-DEFAULT_PASS="$(generate_random_alnum 24)"
-if [[ -n "$ARG_PASS" ]]; then
-  PROXY_PASS="$ARG_PASS"
-elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
-  PROXY_PASS="$DEFAULT_PASS"
-else
-  read -r -p "SOCKS5 Password [Enter for random]: " INPUT_PASS || true
-  PROXY_PASS="${INPUT_PASS:-$DEFAULT_PASS}"
-fi
+  if is_port_in_use "$PROXY_PORT"; then
+    echo "Warning: TCP port ${PROXY_PORT} appears to be in use already."
+    if [[ "$NON_INTERACTIVE" -eq 0 ]] && ! confirm "Continue with port ${PROXY_PORT} anyway?"; then
+      exit 1
+    fi
+  fi
 
-if ! validate_ascii_cred "$PROXY_PASS"; then
-  echo "Error: Password must be 1-255 printable ASCII characters without spaces." >&2
-  exit 1
-fi
+  # 2. Username selection
+  DEFAULT_USER="px$(generate_random_alnum 10)"
+  if [[ -n "$ARG_USER" ]]; then
+    PROXY_USER="$ARG_USER"
+  elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+    PROXY_USER="$DEFAULT_USER"
+  else
+    read -r -p "SOCKS5 Username [Enter for random: ${DEFAULT_USER}]: " INPUT_USER || true
+    PROXY_USER="${INPUT_USER:-$DEFAULT_USER}"
+  fi
 
-# 4. Write .env with strict permissions (0600)
-(
-  umask 077
-  cat > .env <<EOF
+  if ! validate_username "$PROXY_USER"; then
+    echo "Error: Username must be 1-64 characters using only A-Z, a-z, 0-9, '.', '_', or '-'." >&2
+    exit 1
+  fi
+
+  # 3. Password selection
+  DEFAULT_PASS="$(generate_random_alnum 24)"
+  if [[ -n "$ARG_PASS" ]]; then
+    PROXY_PASS="$ARG_PASS"
+  elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+    PROXY_PASS="$DEFAULT_PASS"
+  else
+    read -r -p "SOCKS5 Password (min ${MIN_PASS_LEN} chars) [Enter for random]: " INPUT_PASS || true
+    PROXY_PASS="${INPUT_PASS:-$DEFAULT_PASS}"
+  fi
+
+  if ! validate_password "$PROXY_PASS"; then
+    echo "Error: Password must be ${MIN_PASS_LEN}-128 characters using only A-Z, a-z, 0-9, '.', '_', or '-'." >&2
+    exit 1
+  fi
+
+  # 4. Write .env with strict permissions (0600)
+  (
+    umask 077
+    cat > .env <<EOF
 PROXY_PORT=${PROXY_PORT}
 PROXY_USER=${PROXY_USER}
 PROXY_PASS=${PROXY_PASS}
+BLOCK_PRIVATE_DESTINATIONS=true
 EOF
-)
-chmod 600 .env
-echo
-echo "Saved configuration to ${SCRIPT_DIR}/.env (chmod 600)."
+  )
+  chmod 600 .env
+  echo
+  echo "Saved configuration to ${SCRIPT_DIR}/.env (chmod 600)."
+fi
 
 # 5. Pull prebuilt image (fast) or build locally, then start container
 echo
@@ -294,41 +326,7 @@ if ! "${DOCKER_CMD[@]}" ps --filter "name=^/titanium-socks-proxy$" --filter "sta
   exit 1
 fi
 
-# 7. Optional UFW firewall rule
-echo
-handle_ufw() {
-  if ! command -v ufw >/dev/null 2>&1; then
-    echo "UFW is not installed on this server; skipping firewall configuration."
-    return 0
-  fi
-
-  local do_open=0
-  if [[ "$UFW_MODE" == "yes" ]]; then
-    do_open=1
-  elif [[ "$UFW_MODE" == "ask" && "$NON_INTERACTIVE" -eq 0 ]]; then
-    if confirm "Open TCP port ${PROXY_PORT} in UFW firewall?"; then
-      do_open=1
-    fi
-  fi
-
-  if [[ "$do_open" -eq 1 ]]; then
-    run_privileged ufw allow "${PROXY_PORT}/tcp" comment "Titanium SOCKS5 Proxy"
-    local ufw_state
-    ufw_state="$(run_privileged ufw status 2>/dev/null | head -n 1 || true)"
-    echo "UFW rule added for ${PROXY_PORT}/tcp (${ufw_state})."
-    if [[ "$ufw_state" == *"inactive"* ]]; then
-      echo "Note: UFW is currently inactive. Remember to allow SSH before enabling UFW."
-    fi
-  else
-    echo "Skipped UFW configuration. If your firewall is active, remember to allow ${PROXY_PORT}/tcp."
-  fi
-}
-
-if [[ "$UFW_MODE" != "no" ]]; then
-  handle_ufw
-fi
-
-# 8. Detect public IP for convenience
+# 7. Detect public IP for convenience
 SERVER_IP=""
 if command -v curl >/dev/null 2>&1; then
   SERVER_IP="$(curl -fsS -4 --max-time 4 https://api.ipify.org 2>/dev/null || curl -fsS -4 --max-time 4 https://ifconfig.me 2>/dev/null || true)"
@@ -336,6 +334,8 @@ fi
 if [[ -z "$SERVER_IP" ]]; then
   SERVER_IP="<YOUR_SERVER_IP>"
 fi
+
+COMPOSE_DISPLAY="${COMPOSE_CMD[*]}"
 
 cat <<EOF
 
@@ -354,10 +354,17 @@ FoxyProxy Configuration:
 Quick test command (run from your local machine):
   curl --socks5-hostname "${PROXY_USER}:${PROXY_PASS}@${SERVER_IP}:${PROXY_PORT}" https://api.ipify.org
 
+Firewall Notice (IMPORTANT):
+  Configure firewall rules for TCP port ${PROXY_PORT} on your cloud /
+  server-level firewall (e.g., AWS Security Group, Hetzner Firewall,
+  DigitalOcean Cloud Firewall, or Docker's DOCKER-USER iptables chain).
+  Do NOT rely on UFW: Docker inserts its own NAT/forwarding rules before
+  UFW's INPUT chain, so Docker-published ports bypass UFW completely.
+
 Useful commands on this server:
-  View logs  : docker compose logs -f
-  Restart    : docker compose restart
-  Stop/Remove: docker compose down
+  View logs  : ${COMPOSE_DISPLAY} logs -f
+  Restart    : ${COMPOSE_DISPLAY} restart
+  Stop/Remove: ${COMPOSE_DISPLAY} down
   Credentials: cat ${SCRIPT_DIR}/.env
 ============================================================
 EOF

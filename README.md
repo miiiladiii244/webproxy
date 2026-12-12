@@ -4,13 +4,13 @@ One-command Docker setup for a fast, authenticated **SOCKS5** proxy on Ubuntu se
 
 ## Features
 
-- **SOCKS5 with RFC 1929 username/password authentication** (unauthenticated SOCKS4/SOCKS5 connections are rejected; credentials compared in constant time via SHA-256).
+- **SOCKS5 with RFC 1929 username/password authentication** — unauthenticated SOCKS5 and all SOCKS4 connections are rejected; credentials are compared in constant time via SHA-256, passwords must be at least 12 characters, and failed logins are logged to `stderr`.
+- **Internal network SSRF protection (on by default)** — blocks outbound connections to loopback, RFC 1918 private networks, Docker host bridges, and cloud metadata (`169.254.169.254`). Set `BLOCK_PRIVATE_DESTINATIONS=false` in `.env` if you intentionally want internal network access.
 - **End-to-end TLS passthrough** (`decryptSsl: false`) — no MITM or custom CA certificates needed in your browser.
 - **Random unused port** (20000–60000) or any custom port you specify.
-- **Random ASCII username & 24-character password** stored locally in `.env` (`chmod 600`, git-ignored).
+- **Random safe ASCII username & 24-character password** stored locally in `.env` (`chmod 600`, git-ignored).
 - **`restart: always`** Docker Compose policy so the proxy survives reboots and crashes.
 - **Hardened container:** Ubuntu chiseled .NET 10 runtime (no shell), non-root user, read-only root filesystem, `cap_drop: [ALL]`, `no-new-privileges`.
-- **Optional UFW firewall rule** with interactive confirmation prompt.
 
 ## Quick Start (Ubuntu Server)
 
@@ -22,28 +22,41 @@ cd webproxy
 
 `setup.sh` will:
 1. Check for Docker & Docker Compose (offering to install Docker if missing).
-2. Prompt for a port (press **Enter** for a random unused high port) and credentials (press **Enter** for random username & password).
-3. Save credentials to `.env` (`chmod 600`) and start the container with `restart: always`.
-4. Ask for confirmation before opening the TCP port in **UFW** (optional).
-5. Print ready-to-paste **FoxyProxy** settings and a `curl` verification command.
+2. Prompt for a port (press **Enter** for a random unused high port) and credentials (press **Enter** for random username & 24-char password; user-supplied values allow `A-Z`, `a-z`, `0-9`, `.`, `_`, `-` and passwords require at least 12 characters).
+3. Save configuration to `.env` (`chmod 600`), pull the prebuilt multi-arch image from GHCR (or build locally if unavailable), and start the container with `restart: always`.
+4. Print ready-to-paste **FoxyProxy** settings and a `curl` verification command.
 
 ### Non-Interactive / CLI Options
 
 ```bash
-# Fully automated with random port + random credentials, skip UFW prompt
-./setup.sh -y --no-ufw
+# Non-interactive: generates random port/credentials on first run,
+# or preserves existing .env on subsequent runs so clients don't break
+./setup.sh -y
 
-# Custom port + automatic UFW allow rule + random credentials
-./setup.sh -y --port 31280 --ufw
+# Force regenerating credentials and port in non-interactive mode
+./setup.sh -y --force
 
-# Custom port, username, and password
-./setup.sh -y --port 31280 --user myuser --pass MyStrongPass123 --ufw
+# Custom port + random credentials
+./setup.sh -y --port 31280
 
-# Force building from source locally instead of pulling the prebuilt GHCR image
+# Custom port, username, and password (password >= 12 chars)
+./setup.sh -y --port 31280 --user myuser --pass MyStrongPass1234
+
+# Force building from source locally instead of pulling from GHCR
 ./setup.sh --build
 ```
 
+> **Forks / custom registries:** Override the Docker image via `PROXY_IMAGE=ghcr.io/<owner>/<repo>:latest` or pass `--build` to build locally from source.
+
 Run `./setup.sh --help` for all options.
+
+## Firewall Setup (Why UFW Is Not Used)
+
+**Do not rely on UFW to open or restrict your proxy port.** Docker inserts its own `iptables`/`nftables` NAT and `FORWARD` rules *before* UFW's `INPUT` chain, which means **any port published by Docker (`ports:` in `docker-compose.yml`) bypasses UFW completely** — even if UFW is active and set to deny incoming traffic.
+
+Instead, manage access to TCP port `<PROXY_PORT>` using:
+1. **Your cloud / server provider firewall (recommended)** — e.g., Hetzner Cloud Firewall, DigitalOcean Cloud Firewall, AWS Security Group, Azure NSG, or Oracle Cloud Security List. Allow TCP `<PROXY_PORT>` only from your IP address(es) if you have a static IP, or open it there if your provider blocks inbound traffic by default.
+2. **Docker's `DOCKER-USER` chain (host-level `iptables`)** — if you have no cloud firewall and want to restrict access on the host itself, add rules to the `DOCKER-USER` chain (which Docker evaluates before its own `DOCKER` chain).
 
 ## FoxyProxy Configuration
 
@@ -65,7 +78,7 @@ curl --socks5-hostname "<USER>:<PASS>@<SERVER_IP>:<PORT>" https://api.ipify.org
 ## Management
 
 ```bash
-# View live logs
+# View live logs (including failed auth attempts)
 docker compose logs -f
 
 # Restart proxy
@@ -78,4 +91,4 @@ docker compose down
 cat .env
 ```
 
-> **Security note:** Standard SOCKS5 username/password auth (RFC 1929) is sent in plaintext over the TCP connection. Use strong random credentials (generated by default), avoid untrusted Wi-Fi networks when connecting directly, or restrict the port in UFW to your static IP if you have one.
+> **Security note:** Standard SOCKS5 username/password auth (RFC 1929) is sent in plaintext over the TCP connection. Always use strong random credentials (24 characters by default), restrict access to your IP on your cloud/server firewall when possible, and avoid transmitting credentials over untrusted networks.

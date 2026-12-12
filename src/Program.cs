@@ -5,6 +5,8 @@ using System.Text;
 using Titanium.Web.Proxy;
 using Titanium.Web.Proxy.Models;
 
+const int MinPasswordLength = 12;
+
 var bindHost = Environment.GetEnvironmentVariable("LISTEN_HOST")?.Trim();
 if (string.IsNullOrEmpty(bindHost))
 {
@@ -37,6 +39,19 @@ if (string.IsNullOrEmpty(expectedUser) || string.IsNullOrEmpty(expectedPass))
     return 1;
 }
 
+if (expectedPass.Length < MinPasswordLength)
+{
+    Console.Error.WriteLine($"Error: PROXY_PASS must be at least {MinPasswordLength} characters long.");
+    return 1;
+}
+
+var blockPrivateRaw = Environment.GetEnvironmentVariable("BLOCK_PRIVATE_DESTINATIONS")?.Trim();
+var blockPrivate = string.IsNullOrEmpty(blockPrivateRaw)
+    ? true
+    : bool.TryParse(blockPrivateRaw, out var parsedBlockPrivate)
+        ? parsedBlockPrivate
+        : throw new ArgumentException($"Invalid BLOCK_PRIVATE_DESTINATIONS '{blockPrivateRaw}'. Expected 'true' or 'false'.");
+
 // Pre-hash credentials for constant-time comparison.
 var expectedUserHash = SHA256.HashData(Encoding.UTF8.GetBytes(expectedUser));
 var expectedPassHash = SHA256.HashData(Encoding.UTF8.GetBytes(expectedPass));
@@ -47,26 +62,38 @@ using var proxyServer = new ProxyServer(
     trustRootCertificateAsAdmin: false)
 {
     ReuseSocket = true,
-    NoDelay = true
+    NoDelay = true,
+    BlockPrivateNetworkDestinations = blockPrivate,
+    BlockLoopbackDestinations = blockPrivate
 };
 
 var socksEndPoint = new SocksProxyEndPoint(bindAddress, port, decryptSsl: false)
 {
-    AuthenticateUserFunc = args =>
+    AuthenticateUserFunc = async args =>
     {
         var userHash = SHA256.HashData(Encoding.UTF8.GetBytes(args.UserName ?? string.Empty));
         var passHash = SHA256.HashData(Encoding.UTF8.GetBytes(args.Password ?? string.Empty));
 
         var userMatch = CryptographicOperations.FixedTimeEquals(userHash, expectedUserHash);
         var passMatch = CryptographicOperations.FixedTimeEquals(passHash, expectedPassHash);
-        return Task.FromResult(userMatch && passMatch);
+        if (userMatch && passMatch)
+        {
+            return true;
+        }
+
+        Console.Error.WriteLine(
+            $"[{DateTimeOffset.UtcNow:O}] SOCKS5 authentication failed from {args.ClientRemoteEndPoint?.Address?.ToString() ?? "unknown"}");
+        await Task.Delay(250);
+        return false;
     }
 };
 
 proxyServer.AddEndPoint(socksEndPoint);
 proxyServer.Start();
 
-Console.WriteLine($"Titanium SOCKS5 proxy listening on {bindAddress}:{port} (RFC 1929 auth enabled, SSL passthrough).");
+Console.WriteLine(
+    $"Titanium SOCKS5 proxy listening on {bindAddress}:{port} " +
+    $"(RFC 1929 auth enabled, SSL passthrough, block private destinations: {blockPrivate}).");
 
 using var shutdown = new ManualResetEventSlim(false);
 
