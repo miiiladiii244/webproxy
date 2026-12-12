@@ -46,11 +46,12 @@ if (expectedPass.Length < MinPasswordLength)
 }
 
 var blockPrivateRaw = Environment.GetEnvironmentVariable("BLOCK_PRIVATE_DESTINATIONS")?.Trim();
-var blockPrivate = string.IsNullOrEmpty(blockPrivateRaw)
-    ? true
-    : bool.TryParse(blockPrivateRaw, out var parsedBlockPrivate)
-        ? parsedBlockPrivate
-        : throw new ArgumentException($"Invalid BLOCK_PRIVATE_DESTINATIONS '{blockPrivateRaw}'. Expected 'true' or 'false'.");
+var blockPrivate = true;
+if (!string.IsNullOrEmpty(blockPrivateRaw) && !bool.TryParse(blockPrivateRaw, out blockPrivate))
+{
+    Console.Error.WriteLine($"Error: Invalid BLOCK_PRIVATE_DESTINATIONS '{blockPrivateRaw}'. Expected 'true' or 'false'.");
+    return 1;
+}
 
 // Pre-hash credentials for constant-time comparison.
 var expectedUserHash = SHA256.HashData(Encoding.UTF8.GetBytes(expectedUser));

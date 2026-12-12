@@ -92,16 +92,36 @@ jobs:
           fi
           echo "PASS: SOCKS4 rejected."
 
-          echo "5. Verifying loopback & cloud metadata destinations are blocked..."
-          if curl -fsS --max-time 5 --socks5-hostname "ciUser123:ciSecretPass987654@127.0.0.1:28443" http://127.0.0.1:28443 >/dev/null 2>&1; then
-            echo "FAIL: Loopback destination was allowed!" >&2
+          echo "5. Verifying private-network & cloud metadata destinations are blocked..."
+          # Private-IP HTTP target on the Docker bridge (172.16.0.0/12).
+          docker run -d --name socks-ci-target busybox:1.37 \
+            sh -c 'mkdir -p /w && echo ok > /w/index.html && exec httpd -f -p 8080 -h /w'
+          docker run -d --name socks-ci-open \
+            -p 127.0.0.1:28444:1080 \
+            -e PROXY_USER="ciUser123" \
+            -e PROXY_PASS="ciSecretPass987654" \
+            -e BLOCK_PRIVATE_DESTINATIONS=false \
+            titanium-socks-proxy:test
+          trap 'docker logs socks-ci-test || true; docker rm -f socks-ci-test socks-ci-target socks-ci-open || true' EXIT
+          target_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' socks-ci-target)"
+          for _ in $(seq 1 30); do
+            docker logs socks-ci-open 2>&1 | grep -q "Titanium SOCKS5 proxy listening" && break
+            sleep 0.5
+          done
+
+          # Positive control: with blocking disabled the private target must be reachable,
+          # otherwise the blocked check below would pass for the wrong reason.
+          curl -fsS --max-time 10 --retry 5 --retry-connrefused --retry-delay 1 \
+            --socks5-hostname "ciUser123:ciSecretPass987654@127.0.0.1:28444" "http://${target_ip}:8080/" >/dev/null
+          if curl -fsS --max-time 5 --socks5-hostname "ciUser123:ciSecretPass987654@127.0.0.1:28443" "http://${target_ip}:8080/" >/dev/null 2>&1; then
+            echo "FAIL: Private destination ${target_ip} was allowed!" >&2
             exit 1
           fi
           if curl -fsS --max-time 5 --socks5-hostname "ciUser123:ciSecretPass987654@127.0.0.1:28443" http://169.254.169.254/latest/meta-data/ >/dev/null 2>&1; then
             echo "FAIL: Cloud metadata destination was allowed!" >&2
             exit 1
           fi
-          echo "PASS: Loopback and metadata destinations blocked."
+          echo "PASS: Private-network and metadata destinations blocked."
 
           echo "6. Verifying container refuses to start without credentials..."
           if timeout 10 docker run --rm titanium-socks-proxy:test >/dev/null 2>&1; then
@@ -116,6 +136,13 @@ jobs:
             exit 1
           fi
           echo "PASS: Weak password rejected."
+
+          echo "8. Verifying container refuses an invalid BLOCK_PRIVATE_DESTINATIONS value..."
+          if timeout 10 docker run --rm -e PROXY_USER=ciUser -e PROXY_PASS=ciSecretPass987654 -e BLOCK_PRIVATE_DESTINATIONS=maybe titanium-socks-proxy:test >/dev/null 2>&1; then
+            echo "FAIL: Container accepted invalid BLOCK_PRIVATE_DESTINATIONS!" >&2
+            exit 1
+          fi
+          echo "PASS: Invalid BLOCK_PRIVATE_DESTINATIONS failed closed."
 
   publish:
     needs: test

@@ -204,11 +204,13 @@ ensure_docker
 
 # Decide whether to keep existing .env or write a new one
 REUSE_EXISTING_ENV=0
+KEEP_UNSPECIFIED_FROM_ENV=0
 if [[ -f ".env" ]]; then
   if [[ "$FORCE_REGEN" -eq 1 ]]; then
     echo "Notice: --force specified; regenerating ${SCRIPT_DIR}/.env."
   elif [[ -n "$ARG_PORT" || -n "$ARG_USER" || -n "$ARG_PASS" ]]; then
-    echo "Notice: Explicit credential/port flags specified; updating ${SCRIPT_DIR}/.env."
+    echo "Notice: Explicit credential/port flags specified; updating ${SCRIPT_DIR}/.env (other values kept)."
+    KEEP_UNSPECIFIED_FROM_ENV=1
   elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
     echo "Existing .env found; keeping existing credentials (pass --force to regenerate)."
     REUSE_EXISTING_ENV=1
@@ -233,14 +235,28 @@ if [[ "$REUSE_EXISTING_ENV" -eq 1 ]]; then
     exit 1
   fi
 else
+  # When only some flags are given, keep the other existing values so clients don't break
+  EXISTING_PORT=""
+  EXISTING_USER=""
+  EXISTING_PASS=""
+  if [[ "$KEEP_UNSPECIFIED_FROM_ENV" -eq 1 ]]; then
+    EXISTING_PORT="$(read_env_value "PROXY_PORT" ".env")"
+    EXISTING_USER="$(read_env_value "PROXY_USER" ".env")"
+    EXISTING_PASS="$(read_env_value "PROXY_PASS" ".env")"
+  fi
+
   # 1. Port selection
-  DEFAULT_PORT="$(pick_random_port)"
+  if validate_port "$EXISTING_PORT"; then
+    DEFAULT_PORT="$EXISTING_PORT"
+  else
+    DEFAULT_PORT="$(pick_random_port)"
+  fi
   if [[ -n "$ARG_PORT" ]]; then
     PROXY_PORT="$ARG_PORT"
   elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
     PROXY_PORT="$DEFAULT_PORT"
   else
-    read -r -p "SOCKS5 Port [Enter for random: ${DEFAULT_PORT}]: " INPUT_PORT || true
+    read -r -p "SOCKS5 Port [Enter for ${DEFAULT_PORT}]: " INPUT_PORT || true
     PROXY_PORT="${INPUT_PORT:-$DEFAULT_PORT}"
   fi
 
@@ -249,7 +265,7 @@ else
     exit 1
   fi
 
-  if is_port_in_use "$PROXY_PORT"; then
+  if [[ "$PROXY_PORT" != "$EXISTING_PORT" ]] && is_port_in_use "$PROXY_PORT"; then
     echo "Warning: TCP port ${PROXY_PORT} appears to be in use already."
     if [[ "$NON_INTERACTIVE" -eq 0 ]] && ! confirm "Continue with port ${PROXY_PORT} anyway?"; then
       exit 1
@@ -257,13 +273,17 @@ else
   fi
 
   # 2. Username selection
-  DEFAULT_USER="px$(generate_random_alnum 10)"
+  if validate_username "$EXISTING_USER"; then
+    DEFAULT_USER="$EXISTING_USER"
+  else
+    DEFAULT_USER="px$(generate_random_alnum 10)"
+  fi
   if [[ -n "$ARG_USER" ]]; then
     PROXY_USER="$ARG_USER"
   elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
     PROXY_USER="$DEFAULT_USER"
   else
-    read -r -p "SOCKS5 Username [Enter for random: ${DEFAULT_USER}]: " INPUT_USER || true
+    read -r -p "SOCKS5 Username [Enter for ${DEFAULT_USER}]: " INPUT_USER || true
     PROXY_USER="${INPUT_USER:-$DEFAULT_USER}"
   fi
 
@@ -273,13 +293,19 @@ else
   fi
 
   # 3. Password selection
-  DEFAULT_PASS="$(generate_random_alnum 24)"
+  if validate_password "$EXISTING_PASS"; then
+    DEFAULT_PASS="$EXISTING_PASS"
+    PASS_DEFAULT_LABEL="keep current"
+  else
+    DEFAULT_PASS="$(generate_random_alnum 24)"
+    PASS_DEFAULT_LABEL="generate random"
+  fi
   if [[ -n "$ARG_PASS" ]]; then
     PROXY_PASS="$ARG_PASS"
   elif [[ "$NON_INTERACTIVE" -eq 1 ]]; then
     PROXY_PASS="$DEFAULT_PASS"
   else
-    read -r -p "SOCKS5 Password (min ${MIN_PASS_LEN} chars) [Enter for random]: " INPUT_PASS || true
+    read -r -p "SOCKS5 Password (min ${MIN_PASS_LEN} chars) [Enter to ${PASS_DEFAULT_LABEL}]: " INPUT_PASS || true
     PROXY_PASS="${INPUT_PASS:-$DEFAULT_PASS}"
   fi
 
