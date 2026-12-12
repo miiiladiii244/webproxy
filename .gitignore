@@ -1,0 +1,7 @@
+.env
+.env.*
+src/bin/
+src/obj/
+*.user
+.vs/
+.DS_Store

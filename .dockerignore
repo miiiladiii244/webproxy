@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+src/bin
+src/obj
+README.md
+LICENSE
+setup.sh
+docker-compose.yml

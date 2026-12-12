@@ -1,0 +1,100 @@
+name: Build, Test & Publish Docker Image
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: titanium-socks-proxy:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run end-to-end SOCKS5 authentication tests
+        run: |
+          set -euo pipefail
+          docker run -d --name socks-ci-test \
+            -p 127.0.0.1:28443:1080 \
+            -e PROXY_USER="ciUser123" \
+            -e PROXY_PASS="ciSecretPass987654" \
+            --read-only --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            titanium-socks-proxy:test
+
+          trap 'docker logs socks-ci-test || true; docker rm -f socks-ci-test || true' EXIT
+
+          sleep 2
+
+          echo "1. Verifying valid SOCKS5 credentials over HTTPS..."
+          curl -fsS --max-time 15 --socks5-hostname "ciUser123:ciSecretPass987654@127.0.0.1:28443" https://example.com >/dev/null
+          echo "PASS: Valid credentials succeeded."
+
+          echo "2. Verifying wrong password is rejected..."
+          if curl -fsS --max-time 10 --socks5-hostname "ciUser123:WrongPass@127.0.0.1:28443" https://example.com >/dev/null 2>&1; then
+            echo "FAIL: Wrong password was accepted!" >&2
+            exit 1
+          fi
+          echo "PASS: Wrong password rejected."
+
+          echo "3. Verifying unauthenticated SOCKS5 is rejected..."
+          if curl -fsS --max-time 10 --socks5-hostname "127.0.0.1:28443" https://example.com >/dev/null 2>&1; then
+            echo "FAIL: Unauthenticated connection was accepted!" >&2
+            exit 1
+          fi
+          echo "PASS: Unauthenticated connection rejected."
+
+          echo "4. Verifying container refuses to start without credentials..."
+          if docker run --rm titanium-socks-proxy:test >/dev/null 2>&1; then
+            echo "FAIL: Container started without credentials!" >&2
+            exit 1
+          fi
+          echo "PASS: Missing credentials failed closed."
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:latest
+            ghcr.io/${{ github.repository }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Hardened Titanium.Web.Proxy SOCKS5 proxy with RFC 1929 authentication
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

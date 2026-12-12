@@ -1,0 +1,27 @@
+services:
+  socks-proxy:
+    image: ghcr.io/miiiladiii244/webproxy:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: titanium-socks-proxy
+    restart: always
+    ports:
+      - "${PROXY_PORT}:1080/tcp"
+    env_file:
+      - .env
+    environment:
+      LISTEN_HOST: "0.0.0.0"
+      LISTEN_PORT: "1080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
