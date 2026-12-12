@@ -52,11 +52,10 @@ jobs:
 
           trap 'docker logs socks-ci-test || true; docker rm -f socks-ci-test || true' EXIT
 
-          echo "Waiting for SOCKS5 proxy port to become ready..."
+          echo "Waiting for SOCKS5 proxy to finish starting..."
           ready=0
           for _ in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/127.0.0.1/28443) 2>/dev/null; then
-              exec 3>&- 3<&-
+            if docker logs socks-ci-test 2>&1 | grep -q "Titanium SOCKS5 proxy listening"; then
               ready=1
               break
             fi
